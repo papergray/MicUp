@@ -1,5 +1,7 @@
 package com.micplugin.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -19,6 +21,10 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.navigation.NavController
 import com.micplugin.plugin.PluginFormat
 import com.micplugin.plugin.PluginPathPrefs
+import com.micplugin.plugin.PluginImporter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun PluginPathsScreen(navController: NavController, vm: AudioViewModel = hiltViewModel()) {
@@ -26,6 +32,29 @@ fun PluginPathsScreen(navController: NavController, vm: AudioViewModel = hiltVie
     val lv2Paths  by vm.lv2Paths.collectAsState()
     val clapPaths by vm.clapPaths.collectAsState()
     val vst3Paths by vm.vst3Paths.collectAsState()
+
+    val scope = rememberCoroutineScope()
+
+    // Android 11+: apps cannot browse /Android/data or load .so files from shared storage.
+    // The system file picker (Storage Access Framework) hands us a read-only URI which we copy
+    // into the app's private plugin folder, where dlopen() works. Fixes #20.
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) scope.launch {
+            val results = withContext(Dispatchers.IO) {
+                uris.map { PluginImporter.importFromUri(context, it) }
+            }
+            val ok = results.count { it.success }
+            val firstErr = results.firstOrNull { !it.success }?.error
+            android.widget.Toast.makeText(
+                context,
+                if (firstErr == null) "Imported $ok plugin(s)" else "Imported $ok, failed: $firstErr",
+                android.widget.Toast.LENGTH_LONG
+            ).show()
+            vm.rescan()
+        }
+    }
 
     var showAddDialog by remember { mutableStateOf(false) }
     var addingFormat  by remember { mutableStateOf(PluginFormat.LV2) }
@@ -69,7 +98,7 @@ fun PluginPathsScreen(navController: NavController, vm: AudioViewModel = hiltVie
                 Text("VST3: file.so", fontSize = 10.sp, color = StudioColors.TextMuted, fontFamily = FontFamily.Monospace)
                 Spacer(Modifier.height(4.dp))
                 Text("Default internal path (always scanned):", fontSize = 10.sp, color = StudioColors.TextMuted)
-                Text("Android/data/com.micplugin/files/plugins/{lv2,clap,vst3}",
+                Text("Use \"Import plugin files…\" below (Android 11+ blocks Android/data)",
                     fontSize = 9.sp, color = StudioColors.Accent, fontFamily = FontFamily.Monospace)
             }
         }
@@ -101,6 +130,16 @@ fun PluginPathsScreen(navController: NavController, vm: AudioViewModel = hiltVie
                 onAdd   = { showAddDialog = true; addingFormat = PluginFormat.VST3 },
                 onRemove = { vm.removePluginPath(context, PluginFormat.VST3, it) },
             )
+
+            // Import via system file picker (works on Android 11+)
+            OutlinedButton(
+                onClick  = { importLauncher.launch(arrayOf("*/*")) },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Default.FolderOpen, null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Import plugin files…")
+            }
 
             // Rescan button
             Button(

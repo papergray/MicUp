@@ -25,10 +25,25 @@ enum class VirtualMicTier {
         ROOT_MAGISK      -> "Root Mode — System-Wide"
     }
     val description: String get() = when (this) {
-        VOIP_STREAM      -> "Processed audio routes through VoIP stream. Works with Meet, Teams, Discord, Zoom."
-        MEDIA_PROJECTION -> "Uses system-wide VOICE_COMMUNICATION injection. Works on Android 14+ to override default mic in most apps."
-        SHIZUKU_ADB      -> "Uses Shizuku (ADB-level) to load ALSA loopback and route processed audio. Apps see 'MicPlugin Virtual Mic' without full root."
-        ROOT_MAGISK      -> "Magisk module creates /dev/snd/virtual_mic via ALSA loopback. All apps see MicPlugin as a separate hardware device."
+        VOIP_STREAM      -> "Processed audio plays through the VoIP/communication stream to your Monitor output."
+        MEDIA_PROJECTION -> "Same as VoIP Compatible, using the system-wide communication audio path on Android 14+."
+        SHIZUKU_ADB      -> "Uses Shizuku (ADB-level) to probe/load ALSA loopback (snd-aloop) when the kernel has it."
+        ROOT_MAGISK      -> "Uses root to probe/load ALSA loopback (snd-aloop) when the kernel has it."
+    }
+
+    /**
+     * Honest limitation text shown next to the description (#18, #21, #24). Previously the UI
+     * promised that every app would hear the processed voice; on stock Android, and with the
+     * current code in every tier, that is not what happens.
+     */
+    val limitation: String get() = when (this) {
+        VOIP_STREAM, MEDIA_PROJECTION ->
+            "Other apps (Discord, Telegram, Instagram, imo, voice recorders) still get the raw " +
+            "microphone or nothing: Android does not let a normal app create a virtual microphone."
+        SHIZUKU_ADB, ROOT_MAGISK ->
+            "Experimental: this tier only prepares ALSA loopback. Processed audio is not yet " +
+            "written into it, so for now it behaves like Software Loopback and other apps do not " +
+            "receive the processed voice."
     }
     val badgeColorHex: Long get() = when (this) {
         VOIP_STREAM      -> 0xFF3DFCACL

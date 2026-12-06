@@ -51,15 +51,11 @@ object SoftwareLoopback {
         monitorTrack!!.setVolume(if (monitorEnabled) 1f else 0f)
         if (android.os.Build.VERSION.SDK_INT >= 23) monitorTrack!!.preferredDevice = null
 
-        // Suppress physical mic playback path — processed path is the only output
-        try {
-            @Suppress("DEPRECATION")
-            audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
-            @Suppress("DEPRECATION")
-            audioManager?.isSpeakerphoneOn = false
-            // Mute mic playback (not recording) — stops raw voice leaking to output
-            audioManager?.isMicrophoneMute = false  // keep recording alive
-        } catch (_: Exception) {}
+        // NOTE (#18/#24): we deliberately do NOT set AudioManager.MODE_IN_COMMUNICATION here.
+        // It made Android believe the whole phone was in a VoIP call, so system voice
+        // recorders refused to start ("Unable to record while in a call") and other apps'
+        // capture was deprioritised. The monitor AudioTrack and the Oboe streams carry their
+        // own usage/preset attributes; the global audio mode is not needed and not ours to own.
 
         running = true
         queue.clear()
@@ -99,10 +95,8 @@ object SoftwareLoopback {
         try { monitorTrack?.stop(); monitorTrack?.release() } catch (_: Exception) {}
         monitorTrack = null
         abandonAudioFocus()
-        try {
-            @Suppress("DEPRECATION") audioManager?.mode = AudioManager.MODE_NORMAL
-            @Suppress("DEPRECATION") audioManager?.isSpeakerphoneOn = false
-        } catch (_: Exception) {}
+        // Mode is never changed by us, so there is nothing to restore (and forcing MODE_NORMAL
+        // here would break a real call the user may be in).
         Log.i(TAG, "SoftwareLoopback stopped")
     }
 

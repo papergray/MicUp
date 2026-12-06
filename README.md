@@ -54,11 +54,18 @@ No Play Store. No sign-in. Just install and go.
 4. Adjust effects with the sliders and knobs
 5. In your call/meeting app, select **MicUp** or the VoIP audio stream as your microphone
 
+### Known limitations (read this if other apps don't hear your processed voice)
+
+- **MicUp currently plays the processed voice to your Monitor output only.** Stock Android does not let a normal app create a virtual microphone, so Discord, Telegram, Instagram, imo and voice recorders still receive the raw mic (or nothing while MicUp holds it).
+- The Shizuku and Root tiers are **experimental**: they probe/load ALSA loopback (`snd-aloop`) but do not yet write processed audio into it, so they currently behave like Software Loopback.
+- Persian / فارسی: در حال حاضر صدای پردازش‌شده فقط از خروجی مانیتور پخش می‌شود و برنامه‌هایی مثل ایمو، تلگرام و اینستاگرام هنوز نمی‌توانند آن را به‌عنوان میکروفون دریافت کنند.
+
 ### Loading Plugins
 
 - Open your file manager, navigate to your plugin `.so` / `.clap` / `.lv2` file
 - Tap it → select **MicUp** → plugin is imported and added automatically
-- Or go to **Settings → Manage Plugin Paths** to add a folder to scan
+- Or go to **Settings → Manage Plugin Paths → Import plugin files…** (works on Android 11+; files are copied into the app's private storage because Android blocks loading code from shared storage)
+- Folders you add by path are scanned too, and plugins found there are copied internally when you add them to the chain
 
 ### Shizuku (optional, no root needed)
 

@@ -37,6 +37,11 @@ fun MainScreen(navController: NavController, vm: AudioViewModel = hiltViewModel(
     val selectedPreset by vm.selectedPreset.collectAsState()
     val pluginSlots by vm.pluginSlots.collectAsState()
     val tier        by vm.virtualMicTier.collectAsState()
+    LaunchedEffect(Unit) {
+        vm.pluginError.collect { msg ->
+            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
 
     var showSaveDialog by remember { mutableStateOf(false) }
     var presetName     by remember { mutableStateOf("") }

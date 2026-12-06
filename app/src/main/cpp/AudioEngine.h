@@ -254,15 +254,17 @@ private:
     CombFilter   combs_[4] = {CombFilter(1116),CombFilter(1188),CombFilter(1277),CombFilter(1356)};
     AllpassFilter aps_[2]  = {AllpassFilter(556), AllpassFilter(441)};
 
-    // ─ Pitch shifter state ─
-    static constexpr int kGrainSize = 2048;
-    static constexpr int kHopOut    = 512;
-    float pitchIn_[kGrainSize*2]{};
-    float pitchOut_[kGrainSize*2]{};
-    float pitchWindow_[kGrainSize]{};
-    int   pitchWritePos_  = 0;
-    float pitchReadFrac_  = 0.0f;
-    // pitchRateCache_ removed (unused)
+    // ─ Pitch shifter state (dual-tap crossfaded delay line) ─
+    // Two read taps sweep through a circular delay line half a window apart. Each tap's
+    // gain is a raised-cosine of its own phase, so it is exactly 0 at the instant its read
+    // pointer wraps -> no discontinuity, no click, any callback size.
+    static constexpr int   kPitchBufSize = 8192;                 // power of 2
+    static constexpr int   kPitchMask    = kPitchBufSize - 1;
+    static constexpr float kPitchWindow  = 2400.0f;              // ~50 ms @ 48 kHz (samples)
+    float pitchBuf_[kPitchBufSize]{};
+    int   pitchWritePos_ = 0;
+    float pitchPhase_    = 0.0f;   // 0..1, tap A phase (tap B = phase + 0.5)
+    bool  pitchWasOn_    = false;
 };
 
 } // namespace micplugin

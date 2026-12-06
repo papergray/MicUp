@@ -31,10 +31,12 @@ object PluginImporter {
             val destDir = destDir(context, format).also { it.mkdirs() }
             val destFile = File(destDir, fileName)
 
-            // Copy bytes
+            // Copy bytes (previous copy is read-only, see below -> remove it first)
+            if (destFile.exists()) { destFile.setWritable(true); destFile.delete() }
             context.contentResolver.openInputStream(uri)?.use { input ->
                 destFile.outputStream().use { output -> input.copyTo(output) }
             } ?: return ImportResult(false, error = "Could not open file")
+            markLoadable(destFile)
 
             Log.i(TAG, "Imported $fileName → ${destFile.absolutePath}")
 
@@ -50,6 +52,47 @@ object PluginImporter {
             Log.e(TAG, "Import failed: $e")
             ImportResult(false, error = e.message ?: "Unknown error")
         }
+    }
+
+    /**
+     * Android 11+ scoped storage and SELinux: dlopen() only works reliably on files inside the
+     * app's own private storage (never /sdcard or /Android/data of another app), and Android 14
+     * wants dynamically loaded code to be read-only. Fixes #20 "plugins can't be loaded on
+     * Android 11+". Returns the path that must be passed to the native loader: the same path if
+     * it is already internal, otherwise an internal copy (plus sibling .ttl files for LV2).
+     * Falls back to the original path (load will then fail and be reported) if the copy fails.
+     */
+    fun ensureInternal(context: Context, path: String, format: PluginFormat): String {
+        return try {
+            val src = File(path)
+            val internalRoot = context.filesDir.canonicalPath
+            if (src.canonicalPath.startsWith(internalRoot)) { markLoadable(src); return path }
+            if (!src.exists() || !src.canRead()) return path
+
+            val destDir = destDir(context, format).also { it.mkdirs() }
+            val dest = File(destDir, src.name)
+            if (!dest.exists() || dest.length() != src.length() || dest.lastModified() < src.lastModified()) {
+                if (dest.exists()) { dest.setWritable(true); dest.delete() }
+                src.inputStream().use { i -> dest.outputStream().use { o -> i.copyTo(o) } }
+            }
+            markLoadable(dest)
+            // LV2 port/parameter info lives in .ttl files next to the binary
+            src.parentFile?.listFiles { f -> f.extension == "ttl" }?.forEach { ttl ->
+                val t = File(destDir, ttl.name)
+                if (!t.exists() || t.length() != ttl.length()) {
+                    try { if (t.exists()) t.delete(); ttl.copyTo(t) } catch (_: Exception) {}
+                }
+            }
+            Log.i(TAG, "Copied $path -> ${dest.absolutePath}")
+            dest.absolutePath
+        } catch (e: Exception) {
+            Log.e(TAG, "ensureInternal failed for $path: $e")
+            path
+        }
+    }
+
+    private fun markLoadable(f: File) {
+        try { f.setReadable(true, false); f.setExecutable(false); f.setWritable(false) } catch (_: Exception) {}
     }
 
     private fun resolveFileName(context: Context, uri: Uri): String? {

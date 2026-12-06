@@ -1,5 +1,6 @@
 package com.micplugin.ui
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.micplugin.audio.AudioEngine
@@ -15,6 +16,9 @@ import com.micplugin.service.ShizukuState
 import com.micplugin.service.VirtualMicService
 import com.micplugin.service.VirtualMicTier
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import java.util.UUID
@@ -55,6 +59,7 @@ data class PitchState(
 
 @HiltViewModel
 class AudioViewModel @Inject constructor(
+    @ApplicationContext private val appContext: Context,
     private val audioEngine: AudioEngine,
     private val pluginManager: PluginManager,
     private val presetManager: PresetManager,
@@ -199,11 +204,29 @@ class AudioViewModel @Inject constructor(
     }
 
     // ── Plugin chain ──────────────────────────────────────────────────────────
+    /** One-shot messages for the UI (plugin failed to load, etc.). */
+    private val _pluginError = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val pluginError: SharedFlow<String> = _pluginError
+
     fun addPlugin(descriptor: PluginDescriptor) {
         viewModelScope.launch {
-            val handle = if (descriptor.format != PluginFormat.APK)
-                audioEngine.loadNativePlugin(descriptor.path, descriptor.format) else 0L
-            val slot = PluginSlot(descriptor = descriptor, nativeHandle = handle)
+            if (descriptor.format == PluginFormat.APK) {
+                audioEngine.pluginChain.addPlugin(PluginSlot(descriptor = descriptor, nativeHandle = 0L))
+                return@launch
+            }
+            // File copy + dlopen can be slow: keep them off the main thread.
+            val (handle, loadedPath) = withContext(Dispatchers.IO) {
+                val internalPath = PluginImporter.ensureInternal(appContext, descriptor.path, descriptor.format)
+                audioEngine.loadNativePlugin(internalPath, descriptor.format) to internalPath
+            }
+            if (handle == 0L) {
+                // Previously a slot with handle 0 was added anyway: it looked loaded but never
+                // touched the audio. Say so instead (#20).
+                _pluginError.tryEmit("Could not load ${descriptor.name}. Check it matches this " +
+                    "device's CPU (arm64) and is a valid ${descriptor.format.name} plugin.")
+                return@launch
+            }
+            val slot = PluginSlot(descriptor = descriptor.copy(path = loadedPath), nativeHandle = handle)
             audioEngine.pluginChain.addPlugin(slot)
         }
     }
@@ -214,9 +237,25 @@ class AudioViewModel @Inject constructor(
         audioEngine.pluginChain.removePlugin(id)
     }
 
-    fun togglePlugin(id: UUID) = audioEngine.pluginChain.toggleEnabled(id)
+    fun togglePlugin(id: UUID) {
+        audioEngine.pluginChain.toggleEnabled(id)
+        // Bypass switch used to flip only the UI state; the native chain never heard about it.
+        audioEngine.pluginChain.getSlot(id)?.let { s ->
+            if (s.nativeHandle != 0L) audioEngine.setNativePluginEnabled(s.nativeHandle, s.enabled)
+        }
+    }
 
-    fun reorderPlugin(from: Int, to: Int) = audioEngine.pluginChain.reorder(from, to)
+    fun reorderPlugin(from: Int, to: Int) {
+        val moved = audioEngine.pluginChain.slots.value.getOrNull(from)
+        audioEngine.pluginChain.reorder(from, to)
+        // Native chain only holds native plugins, so translate to an index among those.
+        if (moved != null && moved.nativeHandle != 0L) {
+            val nativePos = audioEngine.pluginChain.slots.value
+                .filter { it.nativeHandle != 0L }
+                .indexOfFirst { it.nativeHandle == moved.nativeHandle }
+            if (nativePos >= 0) audioEngine.reorderNativePlugin(moved.nativeHandle, nativePos)
+        }
+    }
 
     fun setPluginParam(slotId: UUID, paramId: Int, value: Float) {
         val slot = audioEngine.pluginChain.getSlot(slotId) ?: return

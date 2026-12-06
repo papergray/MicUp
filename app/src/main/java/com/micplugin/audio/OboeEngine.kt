@@ -70,6 +70,14 @@ class OboeEngine @Inject constructor() {
         if (engineHandle != 0L) nativeSetPluginParam(engineHandle, pluginHandle, paramId, value)
     }
 
+    fun setPluginEnabled(pluginHandle: Long, enabled: Boolean) {
+        if (engineHandle != 0L) nativeSetPluginEnabled(engineHandle, pluginHandle, enabled)
+    }
+
+    fun reorderPlugin(pluginHandle: Long, newPos: Int) {
+        if (engineHandle != 0L) nativeReorderPlugin(engineHandle, pluginHandle, newPos)
+    }
+
     fun getSampleRate(): Int = if (engineHandle != 0L) nativeGetSampleRate(engineHandle) else 48000
     fun getFramesPerBurst(): Int = if (engineHandle != 0L) nativeGetFramesPerBurst(engineHandle) else 128
 
@@ -94,6 +102,8 @@ class OboeEngine @Inject constructor() {
     private external fun nativeSetMonitorCallback(handle: Long, callback: Any?)
     private external fun nativeSetInjectionMode(handle: Long, enabled: Boolean)
     private external fun nativeSetInputDevice(handle: Long, deviceId: Int)
+    private external fun nativeSetPluginEnabled(handle: Long, pluginHandle: Long, enabled: Boolean)
+    private external fun nativeReorderPlugin(handle: Long, pluginHandle: Long, newPos: Int)
     private external fun nativeGetSampleRate(handle: Long): Int
     private external fun nativeGetInputSessionId(handle: Long): Int
     private external fun nativeGetFramesPerBurst(handle: Long): Int

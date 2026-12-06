@@ -69,7 +69,15 @@ jobs:
             -Pandroid.injected.signing.store.file=${{ github.workspace }}/release.jks \
             -Pandroid.injected.signing.store.password=${{ secrets.STORE_PASSWORD }} \
             -Pandroid.injected.signing.key.alias=${{ secrets.KEY_ALIAS }} \
-            -Pandroid.injected.signing.key.password=${{ secrets.KEY_PASSWORD }}
+            -Pandroid.injected.signing.key.password=${{ secrets.KEY_PASSWORD }} \
+            -Pandroid.injected.signing.v1-enabled=true \
+            -Pandroid.injected.signing.v2-enabled=true
+
+      - name: Verify APK signature and ABIs
+        run: |
+          BT=$(ls -d $ANDROID_SDK_ROOT/build-tools/* | sort -V | tail -1)
+          $BT/apksigner verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk | head -20
+          unzip -l app/build/outputs/apk/release/app-release.apk | grep "lib/" | awk '{print $4}' | cut -d/ -f2 | sort | uniq -c
 
       - name: Rename APK
         run: |

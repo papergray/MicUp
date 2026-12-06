@@ -22,34 +22,55 @@
 static JavaVM*   gJvm             = nullptr;
 static jobject   gMonitorCallback = nullptr;
 static jmethodID gInvokeMethod    = nullptr;
+static jfloatArray gScratchArr    = nullptr;   // reused every callback (global ref)
+static jclass    gIntegerCls      = nullptr;   // global ref
+static jmethodID gIntValueOf      = nullptr;
 
-// Called from audio thread — zero-copy float pass, no conversion
-static void dispatchToKotlin(const float* buf, int32_t numFrames) {
-    if (!gJvm || !gMonitorCallback || !gInvokeMethod) return;
-    JNIEnv* env = nullptr;
+static constexpr int32_t kMonitorMaxFrames = 2048;
+// Cache of boxed Integers (global refs) so the audio thread never allocates after warm-up.
+static jobject   gBoxedSizes[kMonitorMaxFrames + 1] = {nullptr};
+
+// Keeps the audio thread attached to the JVM for its whole life (attach once, detach at
+// thread exit) instead of attach/detach on every callback.
+struct JvmThreadGuard {
     bool attached = false;
-    jint status = gJvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+    ~JvmThreadGuard() { if (attached && gJvm) gJvm->DetachCurrentThread(); }
+};
+
+// Called from audio thread. Fixes the per-callback FindClass / NewFloatArray /
+// Integer.valueOf / attach+detach that made the RT thread miss deadlines on slower SoCs.
+static void dispatchToKotlin(const float* buf, int32_t numFrames) {
+    JavaVM*     jvm  = gJvm;
+    jobject     cb   = gMonitorCallback;
+    jmethodID   mid  = gInvokeMethod;
+    jfloatArray arr  = gScratchArr;
+    if (!jvm || !cb || !mid || !arr || !gIntegerCls || !gIntValueOf) return;
+    if (numFrames <= 0 || numFrames > kMonitorMaxFrames) return;
+
+    static thread_local JvmThreadGuard guard;
+    JNIEnv* env = nullptr;
+    jint status = jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
     if (status == JNI_EDETACHED) {
-        gJvm->AttachCurrentThread(&env, nullptr);
-        attached = true;
+        if (jvm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+        guard.attached = true;
     }
     if (!env) return;
 
-    // Pass float[] directly — no short conversion, no quality loss, no clipping risk
-    jfloatArray arr = env->NewFloatArray(numFrames);
-    if (arr) {
-        env->SetFloatArrayRegion(arr, 0, numFrames, buf);
-        jobject jSize = env->CallStaticObjectMethod(
-            env->FindClass("java/lang/Integer"),
-            env->GetStaticMethodID(env->FindClass("java/lang/Integer"),
-                "valueOf", "(I)Ljava/lang/Integer;"),
-            (jint)numFrames
-        );
-        env->CallObjectMethod(gMonitorCallback, gInvokeMethod, arr, jSize);
-        env->DeleteLocalRef(arr);
-        if (jSize) env->DeleteLocalRef(jSize);
+    env->SetFloatArrayRegion(arr, 0, numFrames, buf);
+
+    jobject boxed = gBoxedSizes[numFrames];
+    if (!boxed) {   // first time we see this size (rare: 1-3 distinct sizes per session)
+        jobject local = env->CallStaticObjectMethod(gIntegerCls, gIntValueOf, (jint)numFrames);
+        if (!local) return;
+        boxed = env->NewGlobalRef(local);
+        env->DeleteLocalRef(local);
+        gBoxedSizes[numFrames] = boxed;
     }
-    if (attached) gJvm->DetachCurrentThread();
+    // Kotlin side copies synchronously (SoftwareLoopback.writeProcessed), so sharing one
+    // scratch array across callbacks is safe.
+    jobject r = env->CallObjectMethod(cb, mid, arr, boxed);
+    if (r) env->DeleteLocalRef(r);
+    if (env->ExceptionCheck()) env->ExceptionClear();
 }
 
 
@@ -99,14 +120,7 @@ void BiquadFilter::setHighShelf(float fc, float gainDb, float sr) {
 }
 
 // ─── AudioEngine ─────────────────────────────────────────────────────────────
-AudioEngine::AudioEngine() {
-    // Init Hann window for pitch shifter
-    for (int i = 0; i < kGrainSize; i++) {
-        pitchWindow_[i] = 0.5f * (1.0f - std::cos(2.0f * M_PI * i / kGrainSize));
-    }
-    std::fill(pitchIn_,  pitchIn_  + kGrainSize*2, 0.0f);
-    std::fill(pitchOut_, pitchOut_ + kGrainSize*2, 0.0f);
-}
+AudioEngine::AudioEngine() {}
 
 AudioEngine::~AudioEngine() {
     stop();
@@ -332,6 +346,8 @@ void AudioEngine::processEffectsChain(float* buf, int32_t frames) {
 
     if (params_.pitchEnabled.load(std::memory_order_relaxed))
         dsp_pitchShift(buf, frames);
+    else
+        pitchWasOn_ = false;
 }
 
 // ─── Noise Gate ──────────────────────────────────────────────────────────────
@@ -423,28 +439,53 @@ void AudioEngine::dsp_reverb(float* buf, int32_t frames) {
     }
 }
 
-// ─── Granular Pitch Shifter (OLA / time-stretch) ─────────────────────────────
+// ─── Pitch Shifter (dual-tap crossfaded delay line) ──────────────────────────
+// Fixes #19. The old version used a single read pointer that was hard-reset whenever it
+// drifted out of range (audible click each time) and could index the buffer with a negative
+// value on the first samples (undefined behaviour -> garbage ticks). This version has no
+// resets: two taps, raised-cosine gains that sum to 1 and hit 0 exactly at each wrap.
+// RT-safe: no allocation, no locks, works for any numFrames per callback.
 void AudioEngine::dsp_pitchShift(float* buf, int32_t frames) {
-    float semitones = params_.pitchSemitones.load(std::memory_order_relaxed);
-    float rate      = std::pow(2.0f, semitones / 12.0f); // playback rate
+    if (!pitchWasOn_) {                       // just enabled: start from silence, no stale audio
+        std::fill(pitchBuf_, pitchBuf_ + kPitchBufSize, 0.0f);
+        pitchWritePos_ = 0;
+        pitchPhase_    = 0.0f;
+        pitchWasOn_    = true;
+    }
+
+    const float semitones = params_.pitchSemitones.load(std::memory_order_relaxed);
+    const float rate      = std::pow(2.0f, semitones / 12.0f);
+    // Window scales with sample rate so it is ~50 ms everywhere; clamp inside the buffer.
+    const float window    = std::min(kPitchWindow * (float)sampleRate_ / 48000.0f,
+                                     (float)(kPitchBufSize - 4));
+    const float phaseInc  = (1.0f - rate) / window;   // delay sweep speed per sample
+    const float twoPi     = 6.28318530718f;
 
     for (int i = 0; i < frames; i++) {
-        // Write input
-        pitchIn_[pitchWritePos_ % (kGrainSize*2)] = buf[i];
-        pitchWritePos_++;
+        pitchBuf_[pitchWritePos_ & kPitchMask] = buf[i];
 
-        // Read at variable rate (linear interpolation)
-        int   ri   = (int)pitchReadFrac_;
-        float frac = pitchReadFrac_ - ri;
-        int   i0   = ri % (kGrainSize*2);
-        int   i1   = (ri+1) % (kGrainSize*2);
-        buf[i]      = pitchIn_[i0] * (1.0f - frac) + pitchIn_[i1] * frac;
+        float phaseB = pitchPhase_ + 0.5f;
+        if (phaseB >= 1.0f) phaseB -= 1.0f;
 
-        pitchReadFrac_ += rate;
-        // Keep read pointer within 1 grain of write (latency = 1 grain)
-        float lag = pitchWritePos_ - pitchReadFrac_;
-        if (lag > kGrainSize*2 - 1) pitchReadFrac_ = pitchWritePos_ - kGrainSize;
-        if (lag < 1)               pitchReadFrac_ = pitchWritePos_ - kGrainSize;
+        float out = 0.0f;
+        const float phases[2] = { pitchPhase_, phaseB };
+        for (int t = 0; t < 2; t++) {
+            const float ph    = phases[t];
+            const float delay = ph * window + 1.0f;          // >= 1 sample behind write head
+            const float gain  = 0.5f - 0.5f * std::cos(twoPi * ph);
+            float rp = (float)pitchWritePos_ - delay;
+            int   ri = (int)std::floor(rp);
+            float fr = rp - (float)ri;
+            float s0 = pitchBuf_[ri & kPitchMask];           // & works for negatives (2's complement)
+            float s1 = pitchBuf_[(ri + 1) & kPitchMask];
+            out += gain * (s0 + (s1 - s0) * fr);
+        }
+        buf[i] = out;
+
+        pitchWritePos_ = (pitchWritePos_ + 1) & kPitchMask;
+        pitchPhase_   += phaseInc;
+        if (pitchPhase_ >= 1.0f) pitchPhase_ -= 1.0f;
+        else if (pitchPhase_ < 0.0f) pitchPhase_ += 1.0f;
     }
 }
 
@@ -569,6 +610,24 @@ Java_com_micplugin_audio_OboeEngine_nativeSetPluginParam(
     if (gPluginHost) gPluginHost->setPluginParam(pluginHandle, paramId, value);
 }
 
+JNIEXPORT void JNICALL
+Java_com_micplugin_audio_OboeEngine_nativeSetPluginEnabled(
+    JNIEnv*, jobject, jlong /*handle*/, jlong pluginHandle, jboolean enabled) {
+    if (!gPluginHost) return;
+    gPluginHost->setPluginEnabled(pluginHandle, enabled == JNI_TRUE);
+    // Re-arm a plugin that the watchdog had bypassed when the user toggles it back on.
+    if (enabled == JNI_TRUE) {
+        auto inst = gPluginHost->findPlugin(pluginHandle);
+        if (inst) { inst->bypassed.store(false); inst->overruns.store(0); }
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_micplugin_audio_OboeEngine_nativeReorderPlugin(
+    JNIEnv*, jobject, jlong /*handle*/, jlong pluginHandle, jint newPos) {
+    if (gPluginHost) gPluginHost->reorderPlugin(pluginHandle, newPos);
+}
+
 JNIEXPORT jint JNICALL
 Java_com_micplugin_audio_OboeEngine_nativeGetSampleRate(JNIEnv*, jobject, jlong handle) {
     return reinterpret_cast<AudioEngine*>(handle)->sampleRate();
@@ -601,13 +660,30 @@ Java_com_micplugin_audio_OboeEngine_nativeSetMonitorCallback(
 
     env->GetJavaVM(&gJvm);
 
-    if (gMonitorCallback) { env->DeleteGlobalRef(gMonitorCallback); gMonitorCallback = nullptr; }
+    // Stop the audio thread using the old callback before freeing it.
+    jobject old = gMonitorCallback;
+    gMonitorCallback = nullptr;
+    if (old) env->DeleteGlobalRef(old);
+
+    if (!gIntegerCls) {
+        jclass local = env->FindClass("java/lang/Integer");
+        gIntegerCls  = (jclass)env->NewGlobalRef(local);
+        env->DeleteLocalRef(local);
+        gIntValueOf  = env->GetStaticMethodID(gIntegerCls, "valueOf", "(I)Ljava/lang/Integer;");
+    }
+    if (!gScratchArr) {
+        jfloatArray local = env->NewFloatArray(kMonitorMaxFrames);
+        gScratchArr = (jfloatArray)env->NewGlobalRef(local);
+        env->DeleteLocalRef(local);
+    }
 
     if (callback) {
-        gMonitorCallback = env->NewGlobalRef(callback);
-        jclass cls = env->GetObjectClass(gMonitorCallback);
+        jobject g = env->NewGlobalRef(callback);
+        jclass cls = env->GetObjectClass(g);
         gInvokeMethod = env->GetMethodID(cls, "invoke",
             "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+        env->DeleteLocalRef(cls);
+        gMonitorCallback = g;
     }
 }
 

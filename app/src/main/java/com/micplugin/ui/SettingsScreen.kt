@@ -119,6 +119,8 @@ fun SettingsScreen(navController: NavController, vm: AudioViewModel = hiltViewMo
                         }
                         Spacer(Modifier.height(6.dp))
                         Text(tier.description, fontSize = 11.sp, color = StudioColors.TextMuted)
+                        Spacer(Modifier.height(6.dp))
+                        Text(tier.limitation, fontSize = 10.sp, color = StudioColors.MeterAmber, lineHeight = 14.sp)
                     }
                 }
 
