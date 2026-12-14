@@ -13,6 +13,7 @@
 
 #define LOG_TAG "MicPlugin.Engine"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN,  LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 // ── JNI monitor callback globals (file scope, outside micplugin namespace) ──
@@ -147,37 +148,46 @@ bool AudioEngine::openStreams() {
     // deviceId defaults to oboe::kUnspecified (system default mic) unless the user picked
     // a specific input (e.g. a USB sound card) in Settings — see setInputDeviceId().
     int32_t preferredInputId = inputDeviceId_.load(std::memory_order_relaxed);
+    const bool isBluetoothInput = bluetoothInput_.load(std::memory_order_relaxed);
     auto result = builder
         .setDirection(oboe::Direction::Input)
         ->setDeviceId(preferredInputId)
-        ->setInputPreset(oboe::InputPreset::VoiceCommunication)
+        ->setInputPreset(isBluetoothInput
+                         ? oboe::InputPreset::VoiceCommunication
+                         : oboe::InputPreset::Unprocessed)
         ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
         ->setSharingMode(oboe::SharingMode::Exclusive)
         ->setFormat(oboe::AudioFormat::Float)
         ->setChannelCount(1)
-        ->setSampleRate(48000)
         ->openStream(inputStream_);
 
-    if (result != oboe::Result::OK && preferredInputId != oboe::kUnspecified) {
-        // The chosen device may have been unplugged/unavailable — fall back to the
-        // system default rather than leaving the engine unable to start at all.
-        LOGE("Failed to open input stream on device %d: %s — retrying with default device",
-             preferredInputId, oboe::convertToText(result));
-        builder.setDeviceId(oboe::kUnspecified);
+    if (result != oboe::Result::OK && isBluetoothInput) {
+        LOGW("Bluetooth input failed in exclusive low-latency mode (%s); retrying shared mode",
+             oboe::convertToText(result));
+        builder.setSharingMode(oboe::SharingMode::Shared)
+               ->setPerformanceMode(oboe::PerformanceMode::None);
         result = builder.openStream(inputStream_);
     }
 
     if (result != oboe::Result::OK) {
-        LOGE("Failed to open input stream: %s", oboe::convertToText(result));
+        LOGE("Failed to open input stream on device %d: %s",
+             preferredInputId, oboe::convertToText(result));
         return false;
     }
 
     sampleRate_    = inputStream_->getSampleRate();
     framesPerBurst_ = inputStream_->getFramesPerBurst();
-    LOGI("Input stream opened: %dHz, %d frames/burst", sampleRate_, framesPerBurst_);
+    LOGI("Input stream opened: device=%d requested=%d rate=%dHz, %d frames/burst",
+         inputStream_->getDeviceId(), preferredInputId, sampleRate_, framesPerBurst_);
+    if (preferredInputId != oboe::kUnspecified &&
+        inputStream_->getDeviceId() != preferredInputId) {
+        LOGE("Requested input device %d but Oboe opened device %d",
+             preferredInputId, inputStream_->getDeviceId());
+    }
 
     // ─ Output stream (playback → VOICE_COMMUNICATION) ────────────────────────
     builder.setDirection(oboe::Direction::Output)
+           ->setDeviceId(oboe::kUnspecified)
            ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
            ->setSharingMode(oboe::SharingMode::Exclusive)
            ->setFormat(oboe::AudioFormat::Float)
@@ -273,7 +283,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
     // output device. Leaving the processed mic in `out` here would play it to the
     // speaker/earpiece unconditionally - i.e. you always hear yourself, even with the
     // monitor switched off. dispatchToKotlin() already copied the buffer, so zeroing it
-    // now does not affect the virtual-mic / loopback path.
+    // now does not affect local monitoring. Virtual-microphone PCM injection is not implemented.
     std::fill(out, out + numFrames, 0.0f);
 
     return oboe::DataCallbackResult::Continue;
@@ -639,19 +649,12 @@ Java_com_micplugin_audio_OboeEngine_nativeGetFramesPerBurst(JNIEnv*, jobject, jl
 }
 
 JNIEXPORT void JNICALL
-Java_com_micplugin_audio_OboeEngine_nativeSetInjectionMode(
-    JNIEnv*, jobject, jlong handle, jboolean enabled) {
-    auto* engine = reinterpret_cast<AudioEngine*>(handle);
-    engine->params().injectionMode.store(enabled == JNI_TRUE, std::memory_order_relaxed);
-    LOGI("Injection mode: %s", enabled ? "ON (Shizuku/Root)" : "OFF (software loopback)");
-}
-
-JNIEXPORT void JNICALL
 Java_com_micplugin_audio_OboeEngine_nativeSetInputDevice(
-    JNIEnv*, jobject, jlong handle, jint deviceId) {
+    JNIEnv*, jobject, jlong handle, jint deviceId, jboolean isBluetoothComm) {
     auto* engine = reinterpret_cast<micplugin::AudioEngine*>(handle);
-    if (engine) engine->setInputDeviceId(deviceId);
-    LOGI("Input device set to %d", deviceId);
+    if (engine) engine->setInputDeviceId(deviceId, isBluetoothComm == JNI_TRUE);
+    LOGI("Input device set to %d (Bluetooth communication=%s)",
+         deviceId, isBluetoothComm == JNI_TRUE ? "yes" : "no");
 }
 
 JNIEXPORT void JNICALL

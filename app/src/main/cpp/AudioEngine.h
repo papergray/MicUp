@@ -89,10 +89,6 @@ struct EffectParams {
     // Master bypass
     std::atomic<bool>  masterBypass{false};
 
-    // Injection mode: true = Shizuku/Root tier, let audio out of native stream
-    //                false = software loopback tier, zero native output (Kotlin handles monitor)
-    std::atomic<bool>  injectionMode{false};
-
     // Monitoring now handled in Kotlin via JNI callback — param 98 unused
 
     EffectParams() {
@@ -171,8 +167,9 @@ public:
     // Fixes #5: previously the input stream always opened on whatever the OS considered the
     // default mic, so an external/USB sound card's input could never be selected even though
     // its output could. Safe to call while running — reopens the streams to apply.
-    void setInputDeviceId(int32_t deviceId) {
+    void setInputDeviceId(int32_t deviceId, bool isBluetoothComm) {
         inputDeviceId_.store(deviceId, std::memory_order_relaxed);
+        bluetoothInput_.store(isBluetoothComm, std::memory_order_relaxed);
         if (running_.load(std::memory_order_acquire)) {
             closeStreams();
             openStreams();
@@ -211,6 +208,7 @@ private:
     // Preferred input device id — see setInputDeviceId() above. oboe::kUnspecified means
     // "let the system pick", which preserves the original default behavior.
     std::atomic<int32_t> inputDeviceId_{oboe::kUnspecified};
+    std::atomic<bool> bluetoothInput_{false};
 
     // Restart loop protection
     static constexpr int kMaxRestarts = 5;

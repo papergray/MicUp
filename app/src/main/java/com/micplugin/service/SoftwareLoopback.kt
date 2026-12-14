@@ -169,16 +169,23 @@ object SoftwareLoopback {
         val list = mutableListOf(OutputDevice(-1, "Auto (system default)", -1))
         if (Build.VERSION.SDK_INT >= 23) {
             am.getDevices(AudioManager.GET_DEVICES_INPUTS).forEach { d ->
+                if (d.type !in setOf(
+                        AudioDeviceInfo.TYPE_BUILTIN_MIC,
+                        AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                        AudioDeviceInfo.TYPE_USB_DEVICE,
+                        AudioDeviceInfo.TYPE_USB_HEADSET,
+                        AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                        AudioDeviceInfo.TYPE_BLE_HEADSET,
+                    )
+                ) return@forEach
                 val name = when (d.type) {
                     AudioDeviceInfo.TYPE_BUILTIN_MIC       -> "Built-in Mic"
                     AudioDeviceInfo.TYPE_WIRED_HEADSET     -> "Wired Headset Mic"
-                    AudioDeviceInfo.TYPE_BLUETOOTH_SCO     -> "Bluetooth SCO Mic"
-                    AudioDeviceInfo.TYPE_BLE_HEADSET       -> "BLE Headset Mic"
+                    AudioDeviceInfo.TYPE_BLUETOOTH_SCO     -> d.productName?.toString()?.takeIf { it.isNotBlank() } ?: "Bluetooth SCO Mic"
+                    AudioDeviceInfo.TYPE_BLE_HEADSET       -> d.productName?.toString()?.takeIf { it.isNotBlank() } ?: "BLE Headset Mic"
                     AudioDeviceInfo.TYPE_USB_HEADSET       -> "USB Headset Mic"
                     AudioDeviceInfo.TYPE_USB_DEVICE        -> d.productName?.toString()?.takeIf { it.isNotBlank() } ?: "USB Audio Device"
-                    AudioDeviceInfo.TYPE_LINE_ANALOG,
-                    AudioDeviceInfo.TYPE_LINE_DIGITAL      -> d.productName?.toString()?.takeIf { it.isNotBlank() } ?: "Line-in"
-                    else -> d.productName?.toString()?.takeIf { it.isNotBlank() } ?: return@forEach
+                    else -> return@forEach
                 }
                 list.add(OutputDevice(d.id, name, d.type))
             }

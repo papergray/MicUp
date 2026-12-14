@@ -86,42 +86,18 @@ class ShizukuManager @Inject constructor() {
         return execInternal(cmd)
     }
 
-    /** Exec with auto su-fallback — tries Shizuku first, then root su paths */
-    fun execWithFallback(cmd: String): String? {
-        if (_state.value == ShizukuState.READY) {
-            execInternal(cmd)?.let { return it }
-        }
-        // Fallback: try known su binary paths
-        val suPaths = listOf(
-            "/data/adb/magisk/busybox",
-            "/data/adb/ksu/bin/su",
-            "/system/xbin/su",
-            "/system/bin/su",
-            "su",
-        )
-        for (su in suPaths) {
-            try {
-                val args = if (su.contains("busybox")) arrayOf(su, "sh", "-c", cmd)
-                           else arrayOf(su, "-c", cmd)
-                val p = Runtime.getRuntime().exec(args)
-                val out = p.inputStream.bufferedReader().readText()
-                val err = p.errorStream.bufferedReader().readText()
-                p.waitFor()
-                Log.d(TAG, "execWithFallback[$su][$cmd] => ${out.take(80)}")
-                if (out.isNotBlank()) return out
-            } catch (_: Exception) {}
-        }
-        Log.e(TAG, "execWithFallback: all su paths failed for: $cmd")
-        return null
-    }
-
     private fun execInternal(cmd: String): String? {
         return try {
-            val process = Runtime.getRuntime().exec(arrayOf("sh", "-c", cmd))
+            val process = Shizuku.newProcess(arrayOf("sh", "-c", "$cmd 2>&1"), null, null)
             val out = process.inputStream.bufferedReader().readText()
-            process.waitFor()
-            Log.d(TAG, "exec[$cmd] => ${out.take(120)}")
-            out
+            val exitCode = process.waitFor()
+            if (exitCode != 0) {
+                Log.e(TAG, "Shizuku command failed (exit=$exitCode): ${out.take(120)}")
+                null
+            } else {
+                Log.d(TAG, "exec[$cmd] => ${out.take(120)}")
+                out
+            }
         } catch (e: Exception) {
             Log.e(TAG, "exec failed: $e")
             null
@@ -130,23 +106,23 @@ class ShizukuManager @Inject constructor() {
 
     // ── Helpers used by VirtualMicService ────────────────────────────────────
 
-    /** Load ALSA loopback module so processed audio appears as a mic device */
+    /** Ask the Shizuku shell to load snd-aloop; this may be denied by Android/kernel policy. */
     fun loadAlsaLoopback(): Boolean {
-        val out = execWithFallback("modprobe snd-aloop pcm_substreams=2 2>&1 || insmod /system/lib/modules/snd-aloop.ko pcm_substreams=2 2>&1")
+        val out = exec("modprobe snd-aloop pcm_substreams=2 2>&1 || insmod /system/lib/modules/snd-aloop.ko pcm_substreams=2 2>&1")
         return out != null && !out.contains("error", ignoreCase = true)
     }
 
-    /** Route our audio output to the loopback capture side via tinyalsa */
+    /** Enable the mixer route only after verifying a shell-writable loopback pair exists. */
     fun routeToLoopback(sampleRate: Int = 48000): Boolean {
-        val tinymix = execWithFallback("which tinymix") ?: return false
+        if (!hasWritableAlsaLoopbackPair()) return false
+        val tinymix = exec("which tinymix") ?: return false
         if (tinymix.isBlank()) return false
-        execWithFallback("tinymix 'Loopback Mixer' 1")
-        return true
+        return exec("tinymix 'Loopback Mixer' 1") != null
     }
 
     /** Set microphone as default input (adb-level appops) */
     fun setAppOpsMicDefault(packageName: String): Boolean {
-        val out = execWithFallback("appops set $packageName RECORD_AUDIO allow")
+        val out = exec("appops set $packageName RECORD_AUDIO allow")
         return out != null
     }
 
@@ -163,6 +139,8 @@ class ShizukuManager @Inject constructor() {
     // loopback device actually exists.
     private var loopbackSupportCache: Boolean? = null
     private var loopbackSupportCacheAt: Long = 0L
+    private var writableLoopbackCache: Boolean? = null
+    private var writableLoopbackCacheAt: Long = 0L
 
     fun hasAlsaLoopbackSupport(forceRecheck: Boolean = false): Boolean {
         val now = System.currentTimeMillis()
@@ -174,10 +152,29 @@ class ShizukuManager @Inject constructor() {
         // before that would falsely read as "unsupported" even on capable hardware.
         // This is idempotent: harmless to call again if already loaded.
         loadAlsaLoopback()
-        val out = execWithFallback("cat /proc/asound/cards 2>/dev/null")
+        val out = exec("cat /proc/asound/cards 2>/dev/null")
         val supported = out?.contains("Loopback", ignoreCase = true) == true
         loopbackSupportCache = supported
         loopbackSupportCacheAt = now
         return supported
+    }
+
+    fun hasWritableAlsaLoopbackPair(forceRecheck: Boolean = false): Boolean {
+        val now = System.currentTimeMillis()
+        if (!forceRecheck) {
+            writableLoopbackCache?.let { if (now - writableLoopbackCacheAt < 5000) return it }
+        }
+        val result = exec(
+            "for card in `awk '/Loopback/ {print \$1}' /proc/asound/cards 2>/dev/null`; do " +
+                "for playback in /dev/snd/pcmC\${card}D*p; do " +
+                "[ -e \"\$playback\" ] && [ -w \"\$playback\" ] || continue; " +
+                "for capture in /dev/snd/pcmC\${card}D*c; do " +
+                "[ -e \"\$capture\" ] && [ -w \"\$capture\" ] && " +
+                "echo \"\$playback \$capture\"; done; done; done"
+        )
+        val writable = !result.isNullOrBlank()
+        writableLoopbackCache = writable
+        writableLoopbackCacheAt = now
+        return writable
     }
 }

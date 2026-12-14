@@ -9,6 +9,8 @@ import androidx.core.app.NotificationCompat
 import com.micplugin.MainActivity
 import com.micplugin.R
 import com.micplugin.audio.AudioEngine
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.*
 import javax.inject.Inject
@@ -31,6 +33,7 @@ class AudioProcessingService : Service() {
     }
 
     @Inject lateinit var audioEngine: AudioEngine
+    @Inject lateinit var audioInputRouter: AudioInputRouter
 
     private var wakeLock: PowerManager.WakeLock? = null
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
@@ -140,8 +143,31 @@ class AudioProcessingService : Service() {
             return START_NOT_STICKY
         }
         audioEngine.setMonitorCallback { buf: FloatArray, size: Int -> SoftwareLoopback.writeProcessed(buf, size) }
-        audioEngine.start()
-        startStatusUpdates()
+        scope.launch {
+            val selectedDeviceId = getSharedPreferences("micup_prefs", MODE_PRIVATE)
+                .getInt("input_device_id", -1)
+            val input = if (selectedDeviceId == -1) null else
+                getSystemService(AudioManager::class.java)
+                    .getDevices(AudioManager.GET_DEVICES_INPUTS)
+                    .firstOrNull { it.id == selectedDeviceId }
+            val resolvedDeviceId = if (selectedDeviceId != -1 && input == null) -1 else selectedDeviceId
+            if (resolvedDeviceId != selectedDeviceId) {
+                android.util.Log.w("MicUp.Service", "Saved input device disappeared; using system default")
+                getSharedPreferences("micup_prefs", MODE_PRIVATE).edit()
+                    .putInt("input_device_id", resolvedDeviceId).apply()
+            }
+            val isBluetoothComm = input?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                input?.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+            val routingReady = audioInputRouter.prepareInputRouting(input)
+            if (!routingReady) {
+                android.util.Log.e("MicUp.Service", "Bluetooth input route was not activated")
+            }
+            audioEngine.setInputDevice(resolvedDeviceId, isBluetoothComm)
+            if (!audioEngine.start()) {
+                android.util.Log.e("MicUp.Service", "Audio engine failed to start")
+            }
+            startStatusUpdates()
+        }
         if (!SoftwareLoopback.isRunning) SoftwareLoopback.start(this)
         return START_STICKY
     }
@@ -150,6 +176,7 @@ class AudioProcessingService : Service() {
         updatesStarted = false
         scope.cancel()
         audioEngine.stop()
+        audioInputRouter.clearCommunicationRouting()
         SoftwareLoopback.stop()
         wakeLock?.release()
         super.onDestroy()

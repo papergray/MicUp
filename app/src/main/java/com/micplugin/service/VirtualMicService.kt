@@ -19,16 +19,16 @@ enum class VirtualMicTier {
     VOIP_STREAM, MEDIA_PROJECTION, SHIZUKU_ADB, ROOT_MAGISK;
 
     val displayName: String get() = when (this) {
-        VOIP_STREAM      -> "VoIP Compatible"
-        MEDIA_PROJECTION -> "Software Loopback"
+        VOIP_STREAM      -> "VoIP Monitor"
+        MEDIA_PROJECTION -> "Software Loopback (Monitor)"
         SHIZUKU_ADB      -> "Shizuku — ADB Level"
-        ROOT_MAGISK      -> "Root Mode — System-Wide"
+        ROOT_MAGISK      -> "Root — ALSA Prep (Experimental)"
     }
     val description: String get() = when (this) {
-        VOIP_STREAM      -> "Processed audio plays through the VoIP/communication stream to your Monitor output."
-        MEDIA_PROJECTION -> "Same as VoIP Compatible, using the system-wide communication audio path on Android 14+."
-        SHIZUKU_ADB      -> "Uses Shizuku (ADB-level) to probe/load ALSA loopback (snd-aloop) when the kernel has it."
-        ROOT_MAGISK      -> "Uses root to probe/load ALSA loopback (snd-aloop) when the kernel has it."
+        VOIP_STREAM      -> "Plays processed audio locally through a communication-usage output stream; it is not a virtual microphone."
+        MEDIA_PROJECTION -> "Plays processed audio locally through the Monitor output; it does not inject audio into other apps."
+        SHIZUKU_ADB      -> "Checks for a writable ALSA loopback endpoint through Shizuku; it cannot create one on stock non-rooted Android."
+        ROOT_MAGISK      -> "Experimental ALSA/HAL preparation; processed PCM is not currently injected into other apps."
     }
 
     /**
@@ -143,6 +143,8 @@ class VirtualMicService @Inject constructor(
 
     private val _activeTier = MutableStateFlow(VirtualMicTier.VOIP_STREAM)
     val activeTier: StateFlow<VirtualMicTier> = _activeTier
+    private val _shizukuRoutingWarning = MutableStateFlow<String?>(null)
+    val shizukuRoutingWarning: StateFlow<String?> = _shizukuRoutingWarning
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -164,12 +166,14 @@ class VirtualMicService @Inject constructor(
     }
 
     private fun detectAndSetBestTier() {
-        _activeTier.value = when {
+        val detectedTier = when {
             isRooted()                       -> VirtualMicTier.ROOT_MAGISK
             shizukuManager.isReady           -> VirtualMicTier.SHIZUKU_ADB
             Build.VERSION.SDK_INT >= 34      -> VirtualMicTier.MEDIA_PROJECTION
             else                             -> VirtualMicTier.VOIP_STREAM
         }
+        _activeTier.value = detectedTier
+        if (detectedTier == VirtualMicTier.SHIZUKU_ADB) activateShizukuRouting()
         Log.i(TAG, "Virtual mic tier: ${_activeTier.value}")
     }
 
@@ -194,12 +198,18 @@ class VirtualMicService @Inject constructor(
         // /proc/asound/cards — the actual ground truth, rather than trusting the modprobe
         // command's exit text the way the old code did.
         val working = shizukuManager.hasAlsaLoopbackSupport(forceRecheck = true)
-        val routed = if (working) shizukuManager.routeToLoopback() else false
-        shizukuManager.setAppOpsMicDefault(context.packageName)
-        Log.i(TAG, "ALSA loopback kernel support=$working routed=$routed")
-        if (!working || !routed) {
-            Log.w(TAG, "ALSA loopback not available on this device's kernel (missing snd-aloop?) " +
-                    "— falling back to Software Loopback")
+        val writablePair = working && shizukuManager.hasWritableAlsaLoopbackPair(forceRecheck = true)
+        val routed = writablePair && shizukuManager.routeToLoopback()
+        if (routed) {
+            _shizukuRoutingWarning.value = null
+            shizukuManager.setAppOpsMicDefault(context.packageName)
+        } else {
+            _shizukuRoutingWarning.value = if (!writablePair) {
+                "No writable ALSA loopback device found—Shizuku cannot create a virtual mic on non-rooted Android."
+            } else {
+                "ALSA loopback exists, but MicUp could not configure its routing; virtual-mic output is unavailable."
+            }
+            Log.w(TAG, _shizukuRoutingWarning.value.orEmpty())
             _activeTier.value = VirtualMicTier.MEDIA_PROJECTION
         }
         return working && routed
@@ -216,8 +226,9 @@ class VirtualMicService @Inject constructor(
         VirtualMicTier.MEDIA_PROJECTION -> if (Build.VERSION.SDK_INT >= 29) null
                                            else "Requires Android 10+"
         VirtualMicTier.SHIZUKU_ADB      -> when (shizukuManager.state.value) {
-            ShizukuState.READY       -> if (shizukuManager.hasAlsaLoopbackSupport()) null
-                                         else "Shizuku is ready, but this device's kernel has no ALSA loopback (snd-aloop) support — use Software Loopback instead"
+            ShizukuState.READY       -> if (shizukuManager.hasAlsaLoopbackSupport() &&
+                shizukuManager.hasWritableAlsaLoopbackPair()) null
+                                         else "No writable ALSA loopback device found—Shizuku cannot create a virtual mic on non-rooted Android."
             ShizukuState.NEED_GRANT  -> "Shizuku is running but permission hasn't been granted — tap Grant in Settings"
             ShizukuState.UNAVAILABLE -> "Shizuku is not running — start it via Wireless Debugging or ADB"
         }

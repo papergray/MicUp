@@ -315,58 +315,61 @@ fun KnobWidget(
     val startAngle = 225f
     val sweepAngle = 270f
     val frac = (value - valueRange.start) / (valueRange.endInclusive - valueRange.start)
-    var lastY by remember { mutableFloatStateOf(0f) }
+    val latestValue = rememberUpdatedState(value)
+    val latestOnValueChange = rememberUpdatedState(onValueChange)
 
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Canvas(
+        Box(
             modifier = Modifier
-                .size(size)
-                .pointerInput(Unit) {
+                .size(56.dp)
+                .pointerInput(valueRange) {
+                    var dragValue = latestValue.value
                     detectVerticalDragGestures(
-                        onDragStart = { offset -> lastY = offset.y },
-                        onDragEnd   = {},
+                        onDragStart = { dragValue = latestValue.value },
                         onVerticalDrag = { _, dy ->
-                            val delta = -dy / 200f
                             val range = valueRange.endInclusive - valueRange.start
-                            val newVal = (value + delta * range)
+                            dragValue = (dragValue - dy / 200f * range)
                                 .coerceIn(valueRange.start, valueRange.endInclusive)
-                            onValueChange(newVal)
+                            latestOnValueChange.value(dragValue)
                         },
                     )
                 },
+            contentAlignment = Alignment.Center,
         ) {
-            val cx = size.toPx() / 2
-            val r  = cx - 4.dp.toPx()
+            Canvas(Modifier.size(size)) {
+                val cx = size.toPx() / 2
+                val r  = cx - 4.dp.toPx()
 
-            // Track background
-            drawArc(
-                color     = StudioColors.Border,
-                startAngle = startAngle, sweepAngle = sweepAngle,
-                useCenter  = false,
-                topLeft    = Offset(cx - r, cx - r), size = Size(r * 2, r * 2),
-                style      = androidx.compose.ui.graphics.drawscope.Stroke(width = 3.dp.toPx(),
-                    cap = StrokeCap.Round),
-            )
-            // Active arc
-            drawArc(
-                color      = StudioColors.Accent,
-                startAngle = startAngle, sweepAngle = sweepAngle * frac,
-                useCenter  = false,
-                topLeft    = Offset(cx - r, cx - r), size = Size(r * 2, r * 2),
-                style      = androidx.compose.ui.graphics.drawscope.Stroke(width = 3.dp.toPx(),
-                    cap = StrokeCap.Round),
-            )
-            // Pointer line
-            val angle = Math.toRadians((startAngle + sweepAngle * frac).toDouble())
-            val x2    = cx + (r - 6.dp.toPx()) * cos(angle).toFloat()
-            val y2    = cx + (r - 6.dp.toPx()) * sin(angle).toFloat()
-            drawLine(
-                color  = StudioColors.TextPrimary,
-                start  = Offset(cx, cx),
-                end    = Offset(x2, y2),
-                strokeWidth = 2.dp.toPx(),
-                cap         = StrokeCap.Round,
-            )
+                // Track background
+                drawArc(
+                    color     = StudioColors.Border,
+                    startAngle = startAngle, sweepAngle = sweepAngle,
+                    useCenter  = false,
+                    topLeft    = Offset(cx - r, cx - r), size = Size(r * 2, r * 2),
+                    style      = androidx.compose.ui.graphics.drawscope.Stroke(width = 3.dp.toPx(),
+                        cap = StrokeCap.Round),
+                )
+                // Active arc
+                drawArc(
+                    color      = StudioColors.Accent,
+                    startAngle = startAngle, sweepAngle = sweepAngle * frac,
+                    useCenter  = false,
+                    topLeft    = Offset(cx - r, cx - r), size = Size(r * 2, r * 2),
+                    style      = androidx.compose.ui.graphics.drawscope.Stroke(width = 3.dp.toPx(),
+                        cap = StrokeCap.Round),
+                )
+                // Pointer line
+                val angle = Math.toRadians((startAngle + sweepAngle * frac).toDouble())
+                val x2    = cx + (r - 6.dp.toPx()) * cos(angle).toFloat()
+                val y2    = cx + (r - 6.dp.toPx()) * sin(angle).toFloat()
+                drawLine(
+                    color  = StudioColors.TextPrimary,
+                    start  = Offset(cx, cx),
+                    end    = Offset(x2, y2),
+                    strokeWidth = 2.dp.toPx(),
+                    cap         = StrokeCap.Round,
+                )
+            }
         }
         Text(
             text = "%.1f%s".format(value, unit),

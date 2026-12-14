@@ -45,6 +45,9 @@ class MainActivity : ComponentActivity() {
     private val permissionsToRequest = buildList {
         add(Manifest.permission.RECORD_AUDIO)
         add(Manifest.permission.MODIFY_AUDIO_SETTINGS)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
         if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
         if (Build.VERSION.SDK_INT <= 32) add(Manifest.permission.READ_EXTERNAL_STORAGE)
     }.toTypedArray()

@@ -16,7 +16,7 @@
 
 ## What is MicUp?
 
-MicUp is a real-time microphone processing app for Android. It captures your mic input, runs it through a DSP effects chain, and routes the processed audio to a virtual microphone — so every app on your phone (Discord, Teams, Zoom, WhatsApp, etc.) hears the cleaned-up, processed version of your voice.
+MicUp is a real-time microphone processing app for Android. It captures a selected microphone input, runs it through a DSP effects chain, and lets you monitor the processed audio locally.
 
 No PC required. No monthly subscription.
 
@@ -27,9 +27,10 @@ No PC required. No monthly subscription.
 -  **Built-in DSP chain** — Noise Gate, 10-band EQ, Compressor, Reverb, Pitch Shifter
 -  **Plugin support** — Load LV2, CLAP, and VST3 native plugins (`.so`, `.clap`, `.lv2`)
 -  **Open plugin files** — Tap a plugin file in your file manager to import it directly
--  **Monitor toggle** — Hear your processed audio through headphones, or silence it while still routing to other apps
--  **Shizuku support** — ADB-level ALSA loopback routing without full root
--  **Three virtual mic tiers** — VoIP stream (no root), Shizuku (ADB), or Magisk (full root)
+-  **Monitor toggle** — Hear your processed audio through headphones
+-  **Bluetooth microphone routing** — Select supported Bluetooth HFP/SCO and LE Audio inputs
+-  **Shizuku support** — Checks whether the device already exposes writable ALSA loopback nodes
+-  **Routing modes** — Local monitoring, software loopback, Shizuku, or root diagnostics
 -  **Live VU meters** — Input, output, and gain reduction metering
 -  **Preset system** — Save and load your effect configurations
 -  **Built-in crash reporter** — Crash logs auto-shared for easy bug reporting
@@ -52,12 +53,25 @@ No Play Store. No sign-in. Just install and go.
 2. Grant microphone permission when prompted
 3. Tap the **power button** to start audio processing
 4. Adjust effects with the sliders and knobs
-5. In your call/meeting app, select **MicUp** or the VoIP audio stream as your microphone
+5. Choose an input device under **Settings → Input Device** and use wired or Bluetooth headphones for monitoring.
 
 ### Known limitations (read this if other apps don't hear your processed voice)
 
-- **MicUp currently plays the processed voice to your Monitor output only.** Stock Android does not let a normal app create a virtual microphone, so Discord, Telegram, Instagram, imo and voice recorders still receive the raw mic (or nothing while MicUp holds it).
-- The Shizuku and Root tiers are **experimental**: they probe/load ALSA loopback (`snd-aloop`) but do not yet write processed audio into it, so they currently behave like Software Loopback.
+- Android does not let an ordinary app register a virtual microphone or inject PCM into another app's `AudioRecord`. On non-rooted Android, Discord, calls, and other apps cannot receive MicUp's processed audio as their microphone.
+- Shizuku runs as the Android shell user. It cannot load protected kernel modules or write ALSA nodes unless the ROM already exposes writable loopback devices. MicUp checks for a writable ALSA pair but **does not currently write processed samples into it**.
+- Root access alone is not sufficient: system-wide microphone routing needs a compatible kernel (`CONFIG_SND_ALOOP`) or a working Audio HAL/Magisk integration. MicUp does not currently inject processed PCM into ALSA/HAL, so the root tier does not make it a working Discord microphone.
+- Software Loopback and VoIP modes are for local playback/monitoring. VoIP apps may apply acoustic echo cancellation (AEC) and noise suppression (such as Krisp), which suppress acoustic speaker-to-microphone bleed.
+- ASHA hearing aids are playback-only on Android. A hearing aid microphone is available only when the device supports bidirectional Bluetooth LE Audio or HFP/SCO.
+
+### Capability matrix
+
+| Mode | Requires root? | Live monitoring / local recording | Virtual mic in Discord / calls |
+|------|----------------|-----------------------------------|--------------------------------|
+| Standard / Monitor | No | Yes for live monitoring; no built-in file recorder | No |
+| Software Loopback | No | Yes for live monitoring; no built-in file recorder | No; Android sandboxing and VoIP AEC prevent this |
+| Shizuku | No (ADB) | Yes for live monitoring; no built-in file recorder | No on stock/non-rooted Android; MicUp does not currently inject PCM into ALSA |
+| Root + ALSA / HAL integration | Yes | Yes for live monitoring; no built-in file recorder | Possible only with a compatible `CONFIG_SND_ALOOP` kernel or working HAL shim and PCM injection; not implemented by MicUp yet |
+
 - Persian / فارسی: در حال حاضر صدای پردازش‌شده فقط از خروجی مانیتور پخش می‌شود و برنامه‌هایی مثل ایمو، تلگرام و اینستاگرام هنوز نمی‌توانند آن را به‌عنوان میکروفون دریافت کنند.
 
 ### Loading Plugins
@@ -69,7 +83,7 @@ No Play Store. No sign-in. Just install and go.
 
 ### Shizuku (optional, no root needed)
 
-Shizuku gives MicUp ADB-level access for better audio routing:
+Shizuku gives MicUp ADB-level access to inspect ALSA routing. It cannot bypass Android's audio sandbox or create a virtual mic on a non-rooted device:
 
 1. Install [Shizuku](https://play.google.com/store/apps/details?id=moe.shizuku.privileged.api) from Play Store
 2. Start Shizuku via wireless debugging (Android 11+)

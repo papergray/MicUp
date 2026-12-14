@@ -1,5 +1,9 @@
 package com.micplugin.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -27,6 +31,8 @@ fun SettingsScreen(navController: NavController, vm: AudioViewModel = hiltViewMo
     val status      by vm.engineStatus.collectAsState()
     val tier        by vm.virtualMicTier.collectAsState()
     val shizukuState by vm.shizukuState.collectAsState()
+    val shizukuWarning by vm.shizukuRoutingWarning.collectAsState()
+    val inputRoutingStatus by vm.inputRoutingStatus.collectAsState()
     val context     = LocalContext.current
 
     var crashReports by remember { mutableStateOf<List<java.io.File>>(emptyList()) }
@@ -91,9 +97,12 @@ fun SettingsScreen(navController: NavController, vm: AudioViewModel = hiltViewMo
                 }
                 if (shizukuState == ShizukuState.READY) {
                     Text(
-                        "Shizuku active — ALSA loopback and appops routing available.",
+                        "Shizuku permission granted. ALSA access is checked separately; shell access cannot create a virtual microphone.",
                         fontSize = 10.sp, color = StudioColors.TextMuted, lineHeight = 14.sp,
                     )
+                }
+                shizukuWarning?.let {
+                    Text(it, fontSize = 10.sp, color = Color(0xFFFF6B6B), lineHeight = 14.sp)
                 }
             }
 
@@ -177,6 +186,22 @@ fun SettingsScreen(navController: NavController, vm: AudioViewModel = hiltViewMo
                 val devices    by vm.inputDevices.collectAsState()
                 val selectedId by vm.selectedInputDeviceId.collectAsState()
                 LaunchedEffect(Unit) { vm.loadInputDevices(context) }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT)
+                    != PackageManager.PERMISSION_GRANTED
+                ) {
+                    Text(
+                        "Allow Nearby devices permission to list and route Bluetooth microphone devices.",
+                        fontSize = 10.sp, color = StudioColors.MeterAmber, lineHeight = 14.sp,
+                    )
+                }
+                Text(
+                    "ASHA hearing aids are playback-only on Android; only LE Audio or HFP/SCO hearing aids expose a microphone.",
+                    fontSize = 10.sp, color = StudioColors.TextMuted, lineHeight = 14.sp,
+                )
+                inputRoutingStatus?.let {
+                    Text(it, fontSize = 10.sp, color = Color(0xFFFF6B6B), lineHeight = 14.sp)
+                }
                 if (devices.isEmpty()) {
                     Text("No devices found", fontSize = 12.sp, color = StudioColors.TextMuted)
                 } else {
@@ -339,6 +364,15 @@ private fun TierRow(
                 color      = Color(0xFFFF6B6B).copy(alpha = 0.85f),
                 lineHeight = 12.sp,
                 modifier   = Modifier.padding(start = 48.dp, bottom = 2.dp),
+            )
+        }
+        if (tier == VirtualMicTier.VOIP_STREAM || tier == VirtualMicTier.MEDIA_PROJECTION) {
+            Text(
+                "Discord and other VoIP apps may apply AEC/Krisp noise suppression, which can suppress acoustic speaker-to-mic loopback.",
+                fontSize = 9.sp,
+                color = StudioColors.TextMuted,
+                lineHeight = 12.sp,
+                modifier = Modifier.padding(start = 48.dp, bottom = 2.dp),
             )
         }
     }

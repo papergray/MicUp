@@ -1,6 +1,11 @@
 package com.micplugin.ui
 
 import android.content.Context
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.Handler
+import android.os.Looper
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.micplugin.audio.AudioEngine
@@ -11,6 +16,7 @@ import com.micplugin.preset.Preset
 import com.micplugin.preset.PresetManager
 import com.micplugin.plugin.PluginPathPrefs
 import com.micplugin.service.ShizukuManager
+import com.micplugin.service.AudioInputRouter
 import com.micplugin.service.SoftwareLoopback
 import com.micplugin.service.ShizukuState
 import com.micplugin.service.VirtualMicService
@@ -18,6 +24,7 @@ import com.micplugin.service.VirtualMicTier
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
@@ -65,6 +72,7 @@ class AudioViewModel @Inject constructor(
     private val presetManager: PresetManager,
     private val virtualMicService: VirtualMicService,
     private val shizukuManager: ShizukuManager,
+    private val audioInputRouter: AudioInputRouter,
     private val pluginPathPrefs: PluginPathPrefs,
 ) : ViewModel() {
 
@@ -74,6 +82,8 @@ class AudioViewModel @Inject constructor(
     val discovered:  StateFlow<List<PluginDescriptor>> = pluginManager.discovered
     val presets:     StateFlow<List<Preset>>   = presetManager.presets
     val virtualMicTier: StateFlow<VirtualMicTier> = virtualMicService.activeTier
+    val shizukuRoutingWarning: StateFlow<String?> = virtualMicService.shizukuRoutingWarning
+    val inputRoutingStatus: StateFlow<String?> = audioInputRouter.status
     val shizukuState: StateFlow<ShizukuState> = shizukuManager.state
 
     private val _gateState   = MutableStateFlow(GateState())
@@ -93,16 +103,23 @@ class AudioViewModel @Inject constructor(
     private val _selectedPreset = MutableStateFlow<Preset?>(null)
     val selectedPreset: StateFlow<Preset?> = _selectedPreset
 
+    private val inputDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            refreshInputDevices()
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            refreshInputDevices()
+        }
+    }
+
     init {
+        appContext.getSystemService(AudioManager::class.java).registerAudioDeviceCallback(
+            inputDeviceCallback,
+            Handler(Looper.getMainLooper()),
+        )
         viewModelScope.launch { presetManager.loadAll() }
         viewModelScope.launch { pluginManager.scanAll() }
-        // When tier upgrades to Shizuku/Root, tell C++ engine to stop zeroing output
-        viewModelScope.launch {
-            virtualMicService.activeTier.collect { tier ->
-                val inject = tier == VirtualMicTier.SHIZUKU_ADB || tier == VirtualMicTier.ROOT_MAGISK
-                audioEngine.setInjectionMode(inject)
-            }
-        }
     }
 
     // ── Engine control ─────────────────────────────────────────────────────────
@@ -392,18 +409,65 @@ class AudioViewModel @Inject constructor(
     val selectedInputDeviceId: kotlinx.coroutines.flow.StateFlow<Int> = _selectedInputDeviceId
 
     fun loadInputDevices(context: android.content.Context) {
-        _inputDevices.value = SoftwareLoopback.getInputDevices(context)
+        val devices = SoftwareLoopback.getInputDevices(context)
+        _inputDevices.value = devices
         val saved = context.getSharedPreferences("micup_prefs", android.content.Context.MODE_PRIVATE)
             .getInt("input_device_id", -1)
-        _selectedInputDeviceId.value = saved
-        audioEngine.setInputDevice(saved)
+        val selected = if (devices.any { it.id == saved }) saved else -1
+        _selectedInputDeviceId.value = selected
+        if (selected != saved) {
+            context.getSharedPreferences("micup_prefs", android.content.Context.MODE_PRIVATE)
+                .edit().putInt("input_device_id", selected).apply()
+        }
+        viewModelScope.launch { applyInputDevice(selected) }
     }
 
     fun setInputDevice(context: android.content.Context, deviceId: Int) {
         _selectedInputDeviceId.value = deviceId
-        audioEngine.setInputDevice(deviceId)
         context.getSharedPreferences("micup_prefs", android.content.Context.MODE_PRIVATE)
             .edit().putInt("input_device_id", deviceId).apply()
+        viewModelScope.launch { applyInputDevice(deviceId) }
+    }
+
+    private fun refreshInputDevices() {
+        val devices = SoftwareLoopback.getInputDevices(appContext)
+        _inputDevices.value = devices
+        val selected = _selectedInputDeviceId.value
+        if (selected != -1 && devices.none { it.id == selected }) {
+            _selectedInputDeviceId.value = -1
+            appContext.getSharedPreferences("micup_prefs", Context.MODE_PRIVATE)
+                .edit().putInt("input_device_id", -1).apply()
+            viewModelScope.launch { applyInputDevice(-1) }
+        }
+    }
+
+    private suspend fun applyInputDevice(deviceId: Int) {
+        val device = if (deviceId == -1) null else appContext
+            .getSystemService(AudioManager::class.java)
+            .getDevices(AudioManager.GET_DEVICES_INPUTS)
+            .firstOrNull { it.id == deviceId }
+        val isBluetoothComm = device?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+            device?.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+        if (!audioEngine.status.value.isRunning) {
+            audioInputRouter.clearCommunicationRouting()
+            withContext(Dispatchers.IO) {
+                audioEngine.setInputDevice(deviceId, isBluetoothComm)
+            }
+            return
+        }
+        if (audioInputRouter.prepareInputRouting(device)) {
+            withContext(Dispatchers.IO) {
+                audioEngine.setInputDevice(deviceId, isBluetoothComm)
+            }
+        } else {
+            android.util.Log.e("AudioViewModel", "Failed to activate routing for input device $deviceId")
+        }
+    }
+
+    override fun onCleared() {
+        appContext.getSystemService(AudioManager::class.java)
+            .unregisterAudioDeviceCallback(inputDeviceCallback)
+        super.onCleared()
     }
 
 }
