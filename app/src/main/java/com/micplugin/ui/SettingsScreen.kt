@@ -32,6 +32,7 @@ fun SettingsScreen(navController: NavController, vm: AudioViewModel = hiltViewMo
     val tier        by vm.virtualMicTier.collectAsState()
     val shizukuState by vm.shizukuState.collectAsState()
     val shizukuWarning by vm.shizukuRoutingWarning.collectAsState()
+    val rootWarning by vm.rootRoutingWarning.collectAsState()
     val inputRoutingStatus by vm.inputRoutingStatus.collectAsState()
     val context     = LocalContext.current
 
@@ -130,6 +131,10 @@ fun SettingsScreen(navController: NavController, vm: AudioViewModel = hiltViewMo
                         Text(tier.description, fontSize = 11.sp, color = StudioColors.TextMuted)
                         Spacer(Modifier.height(6.dp))
                         Text(tier.limitation, fontSize = 10.sp, color = StudioColors.MeterAmber, lineHeight = 14.sp)
+                        rootWarning?.let {
+                            Spacer(Modifier.height(6.dp))
+                            Text(it, fontSize = 10.sp, color = Color(0xFFFF6B6B), lineHeight = 14.sp)
+                        }
                     }
                 }
 

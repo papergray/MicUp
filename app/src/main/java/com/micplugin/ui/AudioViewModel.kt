@@ -83,6 +83,7 @@ class AudioViewModel @Inject constructor(
     val presets:     StateFlow<List<Preset>>   = presetManager.presets
     val virtualMicTier: StateFlow<VirtualMicTier> = virtualMicService.activeTier
     val shizukuRoutingWarning: StateFlow<String?> = virtualMicService.shizukuRoutingWarning
+    val rootRoutingWarning: StateFlow<String?> = virtualMicService.rootRoutingWarning
     val inputRoutingStatus: StateFlow<String?> = audioInputRouter.status
     val shizukuState: StateFlow<ShizukuState> = shizukuManager.state
 

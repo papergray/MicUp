@@ -22,28 +22,31 @@ enum class VirtualMicTier {
         VOIP_STREAM      -> "VoIP Monitor"
         MEDIA_PROJECTION -> "Software Loopback (Monitor)"
         SHIZUKU_ADB      -> "Shizuku — ADB Level"
-        ROOT_MAGISK      -> "Root — ALSA Prep (Experimental)"
+        ROOT_MAGISK      -> "Root — ALSA PCM Bridge (Experimental)"
     }
     val description: String get() = when (this) {
         VOIP_STREAM      -> "Plays processed audio locally through a communication-usage output stream; it is not a virtual microphone."
         MEDIA_PROJECTION -> "Plays processed audio locally through the Monitor output; it does not inject audio into other apps."
         SHIZUKU_ADB      -> "Checks for a writable ALSA loopback endpoint through Shizuku; it cannot create one on stock non-rooted Android."
-        ROOT_MAGISK      -> "Experimental ALSA/HAL preparation; processed PCM is not currently injected into other apps."
+        ROOT_MAGISK      -> "Streams processed PCM to a detected ALSA loopback playback node using tinyplay."
     }
 
     /**
      * Honest limitation text shown next to the description (#18, #21, #24). Previously the UI
-     * promised that every app would hear the processed voice; on stock Android, and with the
-     * current code in every tier, that is not what happens.
+     * promised that every app would hear the processed voice; Android still requires the
+     * system audio policy to expose an ALSA loopback capture path to other apps.
      */
     val limitation: String get() = when (this) {
         VOIP_STREAM, MEDIA_PROJECTION ->
             "Other apps (Discord, Telegram, Instagram, imo, voice recorders) still get the raw " +
             "microphone or nothing: Android does not let a normal app create a virtual microphone."
-        SHIZUKU_ADB, ROOT_MAGISK ->
+        SHIZUKU_ADB ->
             "Experimental: this tier only prepares ALSA loopback. Processed audio is not yet " +
             "written into it, so for now it behaves like Software Loopback and other apps do not " +
             "receive the processed voice."
+        ROOT_MAGISK ->
+            "PCM is sent to ALSA loopback only. Discord will receive it only if this ROM's " +
+            "Audio HAL and audio policy expose the loopback capture side as a microphone input."
     }
     val badgeColorHex: Long get() = when (this) {
         VOIP_STREAM      -> 0xFF3DFCACL
@@ -57,48 +60,46 @@ enum class VirtualMicTier {
 class VirtualMicService @Inject constructor(
     @ApplicationContext private val context: Context,
     private val shizukuManager: ShizukuManager,
+    private val rootAlsaPcmBridge: RootAlsaPcmBridge,
 ) {
     companion object {
         private const val TAG = "VirtualMicService"
-        private const val MAGISK_MODULE_ASSET = "micplugin_routing.zip"
 
         fun isRooted(): Boolean {
-            val suPaths = listOf(
-                "/system/bin/su", "/system/xbin/su", "/sbin/su",
-                "/su/bin/su", "/magisk/.core/bin/su", "/data/local/xbin/su",
-                "/data/adb/magisk/busybox", "/data/adb/ksu/bin/su",
+            val candidates = listOf(
+                "/system/bin/su", "/system/xbin/su", "/sbin/su", "/su/bin/su",
+                "/magisk/.core/bin/su", "/data/local/xbin/su", "/data/adb/magisk/su",
+                "/data/adb/ksu/bin/su", "/data/adb/ap/bin/su",
             )
-            if (suPaths.any { File(it).exists() }) return true
-            // Try executing su — catches cases where file exists but path is hidden
-            return try {
-                val p = findSuBinary()?.let {
-                    Runtime.getRuntime().exec(arrayOf(it, "-c", "id"))
-                } ?: Runtime.getRuntime().exec(arrayOf("su", "-c", "id"))
-                val out = p.inputStream.bufferedReader().readText()
-                p.waitFor()
-                out.contains("uid=0")
-            } catch (_: Exception) { false }
+            if (candidates.any { File(it).canExecute() }) return true
+            return System.getenv("PATH").orEmpty().split(":")
+                .any { File(it, "su").canExecute() }
         }
 
-        /** Returns first working su binary path, tries Magisk/KernelSU/standard paths */
+        /** Returns a working su binary path; shell utility binaries are not root binaries. */
         fun findSuBinary(): String? {
             val candidates = listOf(
-                "/data/adb/magisk/busybox",
-                "/data/adb/ksu/bin/su",
-                "/data/adb/magisk/magisk",
-                "/sbin/.magisk/bin/busybox",
                 "/system/xbin/su",
                 "/system/bin/su",
+                "/sbin/su",
+                "/su/bin/su",
+                "/magisk/.core/bin/su",
+                "/data/local/xbin/su",
+                "/data/adb/magisk/su",
+                "/data/adb/ksu/bin/su",
+                "/data/adb/ap/bin/su",
                 "su",
             )
             return candidates.firstOrNull { path ->
                 try {
-                    if (path == "su") {
-                        Runtime.getRuntime().exec(arrayOf("su", "-c", "id")).let { p ->
-                            val ok = p.inputStream.bufferedReader().readText().contains("uid=0")
-                            p.destroy(); ok
-                        }
-                    } else File(path).exists()
+                    if (path != "su" && !File(path).exists()) return@firstOrNull false
+                    val p = Runtime.getRuntime().exec(arrayOf(path, "-c", "id"))
+                    if (!p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) {
+                        p.destroy()
+                        return@firstOrNull false
+                    }
+                    p.exitValue() == 0 &&
+                        p.inputStream.bufferedReader().readText().contains("uid=0")
                 } catch (_: Exception) { false }
             }
         }
@@ -106,38 +107,21 @@ class VirtualMicService @Inject constructor(
         fun execRoot(cmd: String): String? {
             val su = findSuBinary() ?: return null
             return try {
-                val args = if (su.contains("busybox")) arrayOf(su, "sh", "-c", cmd)
-                           else arrayOf(su, "-c", cmd)
-                val p = Runtime.getRuntime().exec(args)
+                val p = ProcessBuilder(su, "-c", cmd).redirectErrorStream(true).start()
+                if (!p.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)) {
+                    p.destroy()
+                    Log.e(TAG, "Root command timed out")
+                    return null
+                }
                 val out = p.inputStream.bufferedReader().readText()
-                p.waitFor()
-                out
-            } catch (_: Exception) { null }
-        }
-
-        // ── ALSA loopback support probe, root path (fixes #2) ───────────────────
-        // Same rationale as ShizukuManager.hasAlsaLoopbackSupport(): being rooted and having
-        // the Magisk module "installed" doesn't guarantee the kernel actually exposes a
-        // loopback card (some MediaTek chipsets ship without snd-aloop support at all, and a
-        // module install typically also needs a reboot to take effect). Check the ground
-        // truth in /proc/asound/cards rather than trusting isRooted() alone.
-        private var rootLoopbackCache: Boolean? = null
-        private var rootLoopbackCacheAt: Long = 0L
-
-        fun hasAlsaLoopbackSupportRoot(forceRecheck: Boolean = false): Boolean {
-            val now = System.currentTimeMillis()
-            if (!forceRecheck) {
-                rootLoopbackCache?.let { if (now - rootLoopbackCacheAt < 5000) return it }
+                if (p.exitValue() == 0) out else {
+                    Log.e(TAG, "Root command failed (exit=${p.exitValue()}): ${out.take(160)}")
+                    null
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Root command failed", e)
+                null
             }
-            // Same rationale as ShizukuManager.hasAlsaLoopbackSupport(): try loading the
-            // module first so a device that supports it but hasn't loaded it yet isn't
-            // misreported as unsupported. Idempotent if already loaded.
-            execRoot("modprobe snd-aloop pcm_substreams=2 2>&1 || insmod /system/lib/modules/snd-aloop.ko pcm_substreams=2 2>&1")
-            val out = execRoot("cat /proc/asound/cards 2>/dev/null")
-            val supported = out?.contains("Loopback", ignoreCase = true) == true
-            rootLoopbackCache = supported
-            rootLoopbackCacheAt = now
-            return supported
         }
     }
 
@@ -145,6 +129,7 @@ class VirtualMicService @Inject constructor(
     val activeTier: StateFlow<VirtualMicTier> = _activeTier
     private val _shizukuRoutingWarning = MutableStateFlow<String?>(null)
     val shizukuRoutingWarning: StateFlow<String?> = _shizukuRoutingWarning
+    val rootRoutingWarning: StateFlow<String?> = rootAlsaPcmBridge.warning
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -166,8 +151,10 @@ class VirtualMicService @Inject constructor(
     }
 
     private fun detectAndSetBestTier() {
+        val rootTierWasEnabled = context.getSharedPreferences("micup_prefs", Context.MODE_PRIVATE)
+            .getBoolean("root_alsa_enabled", false)
         val detectedTier = when {
-            isRooted()                       -> VirtualMicTier.ROOT_MAGISK
+            rootTierWasEnabled && isRooted() -> VirtualMicTier.ROOT_MAGISK
             shizukuManager.isReady           -> VirtualMicTier.SHIZUKU_ADB
             Build.VERSION.SDK_INT >= 34      -> VirtualMicTier.MEDIA_PROJECTION
             else                             -> VirtualMicTier.VOIP_STREAM
@@ -217,6 +204,11 @@ class VirtualMicService @Inject constructor(
 
     fun getActiveTier(): VirtualMicTier = _activeTier.value
     fun getStatusDescription(): String = _activeTier.value.description
+    fun startRootPcmBridge(sampleRate: Int) {
+        rootAlsaPcmBridge.start(sampleRate)
+    }
+    fun stopRootPcmBridge() = rootAlsaPcmBridge.stop()
+    fun writeRootPcm(samples: FloatArray, size: Int) = rootAlsaPcmBridge.writeProcessed(samples, size)
 
     /**
      * Returns null if the tier is available, or a human-readable reason string if not.
@@ -232,11 +224,7 @@ class VirtualMicService @Inject constructor(
             ShizukuState.NEED_GRANT  -> "Shizuku is running but permission hasn't been granted — tap Grant in Settings"
             ShizukuState.UNAVAILABLE -> "Shizuku is not running — start it via Wireless Debugging or ADB"
         }
-        VirtualMicTier.ROOT_MAGISK      -> when {
-            !isRooted()                        -> "Device is not rooted"
-            !hasAlsaLoopbackSupportRoot()       -> "Rooted, but no ALSA loopback device found — install the module and reboot, or this chipset's kernel may not support snd-aloop at all"
-            else                                -> null
-        }
+        VirtualMicTier.ROOT_MAGISK      -> if (isRooted()) null else "Root access is required"
     }
 
     /**
@@ -247,6 +235,10 @@ class VirtualMicService @Inject constructor(
         val reason = checkTierAvailability(tier)
         if (reason != null) return reason
         _activeTier.value = tier
+        context.getSharedPreferences("micup_prefs", Context.MODE_PRIVATE).edit()
+            .putBoolean("root_alsa_enabled", tier == VirtualMicTier.ROOT_MAGISK)
+            .apply()
+        if (tier != VirtualMicTier.ROOT_MAGISK) stopRootPcmBridge()
         if (tier == VirtualMicTier.SHIZUKU_ADB) activateShizukuRouting()
         Log.i(TAG, "Tier manually set to $tier")
         return null
@@ -278,22 +270,13 @@ class VirtualMicService @Inject constructor(
             }
             VirtualMicTier.SHIZUKU_ADB -> {
                 if (isRooted()) {
-                    installMagiskModule(activity)
                     _activeTier.value = VirtualMicTier.ROOT_MAGISK
+                    context.getSharedPreferences("micup_prefs", Context.MODE_PRIVATE).edit()
+                        .putBoolean("root_alsa_enabled", true)
+                        .apply()
                 }
             }
             VirtualMicTier.ROOT_MAGISK -> {}
-        }
-    }
-
-    private fun installMagiskModule(context: Context) {
-        try {
-            val outFile = File(context.cacheDir, MAGISK_MODULE_ASSET)
-            context.assets.open(MAGISK_MODULE_ASSET).use { i -> outFile.outputStream().use { o -> i.copyTo(o) } }
-            execRoot("magisk --install-module ${outFile.absolutePath}") ?: execRoot("/data/adb/magisk/magisk --install-module ${outFile.absolutePath}")
-            Log.i(TAG, "Magisk module extraction triggered")
-        } catch (e: Exception) {
-            Log.e(TAG, "Magisk module install failed: $e")
         }
     }
 }

@@ -58,8 +58,10 @@ No Play Store. No sign-in. Just install and go.
 ### Known limitations (read this if other apps don't hear your processed voice)
 
 - Android does not let an ordinary app register a virtual microphone or inject PCM into another app's `AudioRecord`. On non-rooted Android, Discord, calls, and other apps cannot receive MicUp's processed audio as their microphone.
-- Shizuku runs as the Android shell user. It cannot load protected kernel modules or write ALSA nodes unless the ROM already exposes writable loopback devices. MicUp checks for a writable ALSA pair but **does not currently write processed samples into it**.
-- Root access alone is not sufficient: system-wide microphone routing needs a compatible kernel (`CONFIG_SND_ALOOP`) or a working Audio HAL/Magisk integration. MicUp does not currently inject processed PCM into ALSA/HAL, so the root tier does not make it a working Discord microphone.
+- Shizuku runs as the Android shell user. It cannot load protected kernel modules or write ALSA nodes unless the ROM already exposes writable loopback devices. MicUp checks for a writable ALSA pair but does not stream processed samples into it.
+- The experimental Root tier can stream processed PCM to an already-loaded `snd-aloop` playback node using `tinyplay` when the rooted shell exposes that tool and the device node. It does not install or load a kernel module automatically.
+- Root routing is opt-in. MicUp requests root only after you select the Root tier; it does not change kernel modules, SELinux policy, or audio-policy files.
+- Writing PCM to ALSA is only the first half of a virtual microphone. Android's Audio HAL and audio policy must also expose the loopback capture side as a microphone input; those parts vary by device/ROM and MicUp does not modify them. Root-tier availability therefore does not guarantee that Discord or other apps will receive the processed audio.
 - Software Loopback and VoIP modes are for local playback/monitoring. VoIP apps may apply acoustic echo cancellation (AEC) and noise suppression (such as Krisp), which suppress acoustic speaker-to-microphone bleed.
 - ASHA hearing aids are playback-only on Android. A hearing aid microphone is available only when the device supports bidirectional Bluetooth LE Audio or HFP/SCO.
 
@@ -70,9 +72,9 @@ No Play Store. No sign-in. Just install and go.
 | Standard / Monitor | No | Yes for live monitoring; no built-in file recorder | No |
 | Software Loopback | No | Yes for live monitoring; no built-in file recorder | No; Android sandboxing and VoIP AEC prevent this |
 | Shizuku | No (ADB) | Yes for live monitoring; no built-in file recorder | No on stock/non-rooted Android; MicUp does not currently inject PCM into ALSA |
-| Root + ALSA / HAL integration | Yes | Yes for live monitoring; no built-in file recorder | Possible only with a compatible `CONFIG_SND_ALOOP` kernel or working HAL shim and PCM injection; not implemented by MicUp yet |
+| Root + ALSA / HAL integration | Yes | Yes for live monitoring; no built-in file recorder | MicUp can stream to `snd-aloop` when `tinyplay` and a compatible kernel endpoint exist; Discord still needs ROM-specific Audio HAL/audio-policy exposure |
 
-- Persian / فارسی: در حال حاضر صدای پردازش‌شده فقط از خروجی مانیتور پخش می‌شود و برنامه‌هایی مثل ایمو، تلگرام و اینستاگرام هنوز نمی‌توانند آن را به‌عنوان میکروفون دریافت کنند.
+- Processed audio is available through MicUp's monitor. Apps such as imo, Telegram, and Instagram cannot receive it as microphone input unless the device provides compatible system-level audio routing.
 
 ### Loading Plugins
 

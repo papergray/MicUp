@@ -13,6 +13,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.combine
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -34,6 +35,7 @@ class AudioProcessingService : Service() {
 
     @Inject lateinit var audioEngine: AudioEngine
     @Inject lateinit var audioInputRouter: AudioInputRouter
+    @Inject lateinit var virtualMicService: VirtualMicService
 
     private var wakeLock: PowerManager.WakeLock? = null
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
@@ -136,13 +138,30 @@ class AudioProcessingService : Service() {
     }
 
     private var updatesStarted = false
+    private var rootBridgeUpdatesStarted = false
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             stopSelf()
             return START_NOT_STICKY
         }
-        audioEngine.setMonitorCallback { buf: FloatArray, size: Int -> SoftwareLoopback.writeProcessed(buf, size) }
+        audioEngine.setMonitorCallback { buf: FloatArray, size: Int ->
+            SoftwareLoopback.writeProcessed(buf, size)
+            if (virtualMicService.activeTier.value == VirtualMicTier.ROOT_MAGISK) {
+                virtualMicService.writeRootPcm(buf, size)
+            }
+        }
+        if (!rootBridgeUpdatesStarted) {
+            rootBridgeUpdatesStarted = true
+            scope.launch {
+                combine(virtualMicService.activeTier, audioEngine.status) { tier, status ->
+                    if (tier == VirtualMicTier.ROOT_MAGISK && status.isRunning) status.sampleRate else null
+                }.collect { sampleRate ->
+                    if (sampleRate == null) virtualMicService.stopRootPcmBridge()
+                    else virtualMicService.startRootPcmBridge(sampleRate)
+                }
+            }
+        }
         scope.launch {
             val selectedDeviceId = getSharedPreferences("micup_prefs", MODE_PRIVATE)
                 .getInt("input_device_id", -1)
@@ -174,8 +193,10 @@ class AudioProcessingService : Service() {
 
     override fun onDestroy() {
         updatesStarted = false
+        rootBridgeUpdatesStarted = false
         scope.cancel()
         audioEngine.stop()
+        virtualMicService.stopRootPcmBridge()
         audioInputRouter.clearCommunicationRouting()
         SoftwareLoopback.stop()
         wakeLock?.release()
