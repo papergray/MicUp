@@ -1,10 +1,17 @@
 package com.micplugin.service
 
-import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Parcel
 import android.util.Log
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import moe.shizuku.server.IRemoteProcess
+import moe.shizuku.server.IShizukuService
 import rikka.shizuku.Shizuku
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -88,7 +95,7 @@ class ShizukuManager @Inject constructor() {
 
     private fun execInternal(cmd: String): String? {
         return try {
-            val process = Shizuku.newProcess(arrayOf("sh", "-c", "$cmd 2>&1"), null, null)
+            val process = newProcess(arrayOf("sh", "-c", "$cmd 2>&1"))
             val out = process.inputStream.bufferedReader().readText()
             val exitCode = process.waitFor()
             if (exitCode != 0) {
@@ -102,6 +109,49 @@ class ShizukuManager @Inject constructor() {
             Log.e(TAG, "exec failed: $e")
             null
         }
+    }
+
+    private fun newProcess(cmd: Array<String>): java.lang.Process {
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        try {
+            data.writeInterfaceToken(IShizukuService.DESCRIPTOR)
+            data.writeStringArray(cmd)
+            data.writeStringArray(null)
+            data.writeString(null)
+            val binder = Shizuku.getBinder()
+                ?: throw IllegalStateException("Shizuku binder is unavailable")
+            binder.transact(7, data, reply, 0)
+            reply.readException()
+            val processBinder = reply.readStrongBinder()
+                ?: throw IllegalStateException("Shizuku returned no remote process")
+            val remote = IRemoteProcess.Stub.asInterface(processBinder)
+                ?: throw IllegalStateException("Invalid Shizuku remote process")
+            return ShizukuProcess(remote)
+        } finally {
+            reply.recycle()
+            data.recycle()
+        }
+    }
+
+    private class ShizukuProcess(private val remote: IRemoteProcess) : java.lang.Process() {
+        override fun getOutputStream(): OutputStream =
+            FileOutputStream(remote.outputStream.fileDescriptor)
+
+        override fun getInputStream(): InputStream =
+            FileInputStream(remote.inputStream.fileDescriptor)
+
+        override fun getErrorStream(): InputStream =
+            FileInputStream(remote.errorStream.fileDescriptor)
+
+        override fun waitFor(): Int = remote.waitFor()
+
+        override fun waitFor(timeout: Long, unit: TimeUnit): Boolean =
+            remote.waitForTimeout(unit.toMillis(timeout), "MILLISECONDS")
+
+        override fun exitValue(): Int = remote.exitValue()
+
+        override fun destroy() = remote.destroy()
     }
 
     // ── Helpers used by VirtualMicService ────────────────────────────────────

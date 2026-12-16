@@ -7,6 +7,7 @@ import com.micplugin.plugin.PluginChain
 import com.micplugin.plugin.PluginManager
 import com.micplugin.plugin.PluginPathPrefs
 import com.micplugin.preset.PresetManager
+import com.micplugin.service.RootAlsaPcmBridge
 import com.micplugin.service.ShizukuManager
 import com.micplugin.service.VirtualMicService
 import dagger.Module
@@ -50,5 +51,6 @@ object AppModule {
     fun provideVirtualMicService(
         @ApplicationContext ctx: Context,
         shizukuManager: ShizukuManager,
-    ): VirtualMicService = VirtualMicService(ctx, shizukuManager)
+        rootAlsaPcmBridge: RootAlsaPcmBridge,
+    ): VirtualMicService = VirtualMicService(ctx, shizukuManager, rootAlsaPcmBridge)
 }
